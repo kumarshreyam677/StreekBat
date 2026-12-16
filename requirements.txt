@@ -1,0 +1,8 @@
+fastapi
+uvicorn
+curl_cffi
+python-dotenv
+cryptography
+psycopg2-binary
+groq
+httpx
