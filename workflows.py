@@ -519,7 +519,10 @@ async def morning_email_user(ctx: inngest.Context) -> dict:
                 (run_id,),
             )
             row = cur.fetchone()
-            return dict(row) if row else None
+            if not row:
+                return None
+            import json
+            return json.loads(json.dumps(dict(row), default=str))
 
     row = await ctx.step.run("load-run", _load)
     if not row:
