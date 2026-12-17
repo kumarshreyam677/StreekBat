@@ -30,3 +30,11 @@ CREATE TABLE IF NOT EXISTS daily_runs (
     updated_at TIMESTAMP DEFAULT NOW(),
     UNIQUE(user_id, run_date)
 );
+
+CREATE TABLE IF NOT EXISTS usage_metrics (
+    metric_date DATE NOT NULL,
+    metric_key VARCHAR(64) NOT NULL,
+    metric_value BIGINT NOT NULL DEFAULT 0,
+    updated_at TIMESTAMP DEFAULT NOW(),
+    PRIMARY KEY (metric_date, metric_key)
+);

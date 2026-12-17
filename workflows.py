@@ -1,0 +1,587 @@
+import os
+import random
+from datetime import timedelta
+
+import inngest
+from dotenv import load_dotenv
+
+from crypto import decrypt_text
+from db import (
+    ensure_daily_run,
+    get_capacity_snapshot,
+    get_db,
+    increment_metric,
+    maybe_update_refreshed_cookies,
+    today_ist,
+)
+from emailer import send_audit_email
+from leetcode_client import check_session_health, fetch_daily_problem, submit_and_poll
+from notify import send_admin_alert, send_telegram
+from solver import generate_styled_solution
+
+load_dotenv()
+
+inngest_client = inngest.Inngest(app_id="streekbat")
+
+
+def is_dry_run() -> bool:
+    return os.getenv("DRY_RUN", "true").lower() == "true"
+
+
+async def notify_admin_failure(ctx: inngest.Context) -> None:
+    """Fires only after all automatic retries fail for a single user."""
+    increment_metric("rescue_failures")
+    orig_event = ctx.event.data.get("event", {}) if isinstance(ctx.event.data, dict) else {}
+    orig_data = orig_event.get("data", {}) if isinstance(orig_event, dict) else {}
+    err_info = ctx.event.data.get("error", {}) if isinstance(ctx.event.data, dict) else {}
+
+    fn_id = ctx.event.data.get("function_id", "unknown") if isinstance(ctx.event.data, dict) else "unknown"
+    err_msg = err_info.get("message", "Unknown error") if isinstance(err_info, dict) else str(err_info)
+    user_id = orig_data.get("user_id")
+
+    handle = f"user_id={user_id}"
+    if user_id:
+        try:
+            with get_db() as conn, conn.cursor() as cur:
+                cur.execute("SELECT leetcode_username, email FROM users WHERE id=%s", (user_id,))
+                row = cur.fetchone()
+                if row:
+                    handle = f"{row['leetcode_username']} ({row['email']})"
+        except Exception:
+            pass
+
+    buttons = None
+    if user_id:
+        buttons = [
+            [
+                {"text": "Retry Bot", "callback_data": f"admin_retry:{user_id}"},
+                {"text": "Mark Manually Solved", "callback_data": f"admin_done:{user_id}"},
+            ]
+        ]
+
+    await send_admin_alert(
+        (
+            f"[ADMIN ALERT] Isolated Failure (Other users unaffected)\n"
+            f"Job: {fn_id}\n"
+            f"User: {handle}\n"
+            f"Error: {err_msg[:300]}\n\n"
+            f"Step in manually for this user or tap Retry below."
+        ),
+        buttons=buttons,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 1. HEALTH CHECK (10:00 AM & 5:00 PM IST) — Fan-out per user
+# ---------------------------------------------------------------------------
+@inngest_client.create_function(
+    fn_id="health-check-dispatch",
+    trigger=inngest.TriggerCron(cron="TZ=Asia/Kolkata 0 10,17 * * *"),
+    retries=2,
+)
+async def health_check_dispatch(ctx: inngest.Context) -> dict:
+    def _load_ids():
+        with get_db() as conn, conn.cursor() as cur:
+            cur.execute("SELECT id FROM users")
+            return [r["id"] for r in cur.fetchall()]
+
+    user_ids = await ctx.step.run("load-user-ids", _load_ids)
+    increment_metric("job_runs")
+    if user_ids:
+        events = [inngest.Event(name="streekbat/health.user", data={"user_id": uid}) for uid in user_ids]
+        await ctx.step.send_event("fan-out-health", events)
+    return {"dispatched": len(user_ids)}
+
+
+@inngest_client.create_function(
+    fn_id="health-check-user",
+    trigger=inngest.TriggerEvent(event="streekbat/health.user"),
+    retries=2,
+    concurrency=[inngest.Concurrency(limit=5)],
+    on_failure=notify_admin_failure,
+)
+async def health_check_user(ctx: inngest.Context) -> dict:
+    user_id = int(ctx.event.data["user_id"])
+    increment_metric("job_runs")
+
+    def _check():
+        with get_db() as conn, conn.cursor() as cur:
+            cur.execute("SELECT * FROM users WHERE id=%s", (user_id,))
+            u = cur.fetchone()
+            if not u:
+                return {"status": "missing"}
+            h = check_session_health(decrypt_text(u["enc_session"]), decrypt_text(u["enc_csrf"]))
+            if h.get("ok") and h.get("is_signed_in"):
+                maybe_update_refreshed_cookies(conn, u["id"], h.get("refreshed_session"), h.get("refreshed_csrf"))
+                return {"status": "valid", "chat_id": u["telegram_chat_id"]}
+            cur.execute("UPDATE users SET session_valid=FALSE, updated_at=NOW() WHERE id=%s", (u["id"],))
+            return {
+                "status": "expired",
+                "chat_id": u["telegram_chat_id"],
+                "username": u["leetcode_username"],
+            }
+
+    res = await ctx.step.run("check-session", _check)
+    if res["status"] == "expired" and res.get("chat_id"):
+        await ctx.step.run(
+            "notify-expired",
+            lambda: send_telegram(
+                res["chat_id"],
+                "Alert: Aapka LeetCode session expire ho gaya hai. Laptop par Chrome extension se 10 second mein refresh kar lijiye warna raat ko streak rescue nahi ho payega.",
+            ),
+        )
+    return res
+
+
+# ---------------------------------------------------------------------------
+# 2. DAILY STAGES (10:00, 10:30, 11:00, 11:30 PM IST) — Fan-out per user
+# ---------------------------------------------------------------------------
+async def _dispatch_stage(ctx: inngest.Context, stage: str) -> dict:
+    def _load_ids():
+        with get_db() as conn, conn.cursor() as cur:
+            cur.execute("SELECT id FROM users WHERE session_valid=TRUE")
+            return [r["id"] for r in cur.fetchall()]
+
+    user_ids = await ctx.step.run("load-active-users", _load_ids)
+    increment_metric("job_runs")
+    if user_ids:
+        events = [
+            inngest.Event(name="streekbat/stage.user", data={"user_id": uid, "stage": stage})
+            for uid in user_ids
+        ]
+        await ctx.step.send_event(f"fan-out-{stage}", events)
+    return {"stage": stage, "dispatched": len(user_ids)}
+
+
+@inngest_client.create_function(
+    fn_id="cron-stage-remind",
+    trigger=inngest.TriggerCron(cron="TZ=Asia/Kolkata 0 22 * * *"),
+    retries=2,
+)
+async def cron_stage_remind(ctx: inngest.Context) -> dict:
+    return await _dispatch_stage(ctx, "remind")
+
+
+@inngest_client.create_function(
+    fn_id="cron-stage-busy-check",
+    trigger=inngest.TriggerCron(cron="TZ=Asia/Kolkata 30 22 * * *"),
+    retries=2,
+)
+async def cron_stage_busy_check(ctx: inngest.Context) -> dict:
+    return await _dispatch_stage(ctx, "busy_check")
+
+
+@inngest_client.create_function(
+    fn_id="cron-stage-grant-check",
+    trigger=inngest.TriggerCron(cron="TZ=Asia/Kolkata 0 23 * * *"),
+    retries=2,
+)
+async def cron_stage_grant_check(ctx: inngest.Context) -> dict:
+    return await _dispatch_stage(ctx, "grant_check")
+
+
+@inngest_client.create_function(
+    fn_id="cron-stage-auto-rescue",
+    trigger=inngest.TriggerCron(cron="TZ=Asia/Kolkata 30 23 * * *"),
+    retries=2,
+)
+async def cron_stage_auto_rescue(ctx: inngest.Context) -> dict:
+    return await _dispatch_stage(ctx, "auto_rescue")
+
+
+@inngest_client.create_function(
+    fn_id="process-stage-user",
+    trigger=inngest.TriggerEvent(event="streekbat/stage.user"),
+    retries=3,
+    concurrency=[
+        inngest.Concurrency(limit=5),
+        inngest.Concurrency(limit=1, key="event.data.user_id"),
+    ],
+    on_failure=notify_admin_failure,
+)
+async def process_stage_user(ctx: inngest.Context) -> dict:
+    user_id = int(ctx.event.data["user_id"])
+    stage = str(ctx.event.data["stage"])
+    increment_metric("job_runs")
+
+    def _evaluate():
+        rdate = today_ist()
+        with get_db() as conn, conn.cursor() as cur:
+            cur.execute("SELECT * FROM users WHERE id=%s AND session_valid=TRUE", (user_id,))
+            u = cur.fetchone()
+            if not u:
+                return {"action": "skip", "reason": "inactive"}
+
+            daily = fetch_daily_problem(decrypt_text(u["enc_session"]), decrypt_text(u["enc_csrf"]))
+            maybe_update_refreshed_cookies(conn, u["id"], daily.get("refreshed_session"), daily.get("refreshed_csrf"))
+            run = ensure_daily_run(conn, u["id"], rdate, daily["slug"], daily["title"])
+
+            if daily["user_status"] == "Finish":
+                cur.execute("UPDATE daily_runs SET status='ALREADY_SOLVED', updated_at=NOW() WHERE id=%s", (run["id"],))
+                return {"action": "skip", "reason": "already_solved"}
+
+            if run["status"] in ("USER_DECLINED", "RESCUED", "ALREADY_SOLVED"):
+                return {"action": "skip", "reason": run["status"]}
+
+            on_vacation = bool(u.get("vacation_until") and u["vacation_until"] >= rdate)
+
+            if stage == "remind" and not on_vacation:
+                cur.execute("UPDATE daily_runs SET status='REMINDED', updated_at=NOW() WHERE id=%s", (run["id"],))
+                return {"action": "remind", "chat_id": u["telegram_chat_id"], "title": daily["title"]}
+
+            if stage == "busy_check" and not on_vacation:
+                cur.execute("UPDATE daily_runs SET status='BUSY_ASKED', updated_at=NOW() WHERE id=%s", (run["id"],))
+                return {"action": "busy_check", "chat_id": u["telegram_chat_id"], "title": daily["title"], "run_id": run["id"]}
+
+            if stage == "grant_check" and not on_vacation and run["status"] == "BUSY_ASKED":
+                cur.execute("UPDATE daily_runs SET status='GRANT_ASKED', updated_at=NOW() WHERE id=%s", (run["id"],))
+                return {"action": "grant_check", "chat_id": u["telegram_chat_id"], "run_id": run["id"]}
+
+            if stage == "auto_rescue":
+                if on_vacation or (
+                    u["auto_fallback_consent"] and run["status"] in ("PENDING", "REMINDED", "BUSY_ASKED", "GRANT_ASKED")
+                ):
+                    reason = (
+                        "Travel/Vacation mode active"
+                        if on_vacation
+                        else "No response by 11:30 PM (onboarding fallback consent)"
+                    )
+                    return {"action": "trigger_rescue", "reason": reason}
+
+            return {"action": "skip", "reason": "no_match"}
+
+    decision = await ctx.step.run("evaluate-user-stage", _evaluate)
+    act = decision["action"]
+
+    if act == "remind":
+        await ctx.step.run(
+            "send-remind",
+            lambda: send_telegram(
+                decision["chat_id"],
+                f"10:00 PM Reminder: Aaj ka LeetCode Daily ({decision['title']}) abhi pending hai. Streak bachane ke liye solve kar lijiye!",
+            ),
+        )
+    elif act == "busy_check":
+        await ctx.step.run(
+            "send-busy-check",
+            lambda: send_telegram(
+                decision["chat_id"],
+                f"10:30 PM Check: {decision['title']} abhi unsolved hai. Are you busy somewhere?",
+                buttons=[
+                    [
+                        {"text": "Yes, solve kar do", "callback_data": f"busy_yes:{decision['run_id']}"},
+                        {"text": "No, main kar lunga", "callback_data": f"busy_no:{decision['run_id']}"},
+                    ]
+                ],
+            ),
+        )
+    elif act == "grant_check":
+        await ctx.step.run(
+            "send-grant-check",
+            lambda: send_telegram(
+                decision["chat_id"],
+                "11:00 PM Final Prompt: Koi response nahi mila. Kya hum aapka session access karke streak bacha dein?",
+                buttons=[
+                    [
+                        {"text": "Grant Access", "callback_data": f"grant_yes:{decision['run_id']}"},
+                        {"text": "Deny", "callback_data": f"grant_no:{decision['run_id']}"},
+                    ]
+                ],
+            ),
+        )
+    elif act == "trigger_rescue":
+        await ctx.step.send_event(
+            "enqueue-rescue",
+            inngest.Event(
+                name="streekbat/rescue.requested",
+                data={
+                    "user_id": user_id,
+                    "reason": decision["reason"],
+                    "jitter": True,
+                    "force": False,
+                },
+            ),
+        )
+
+    return decision
+
+
+# ---------------------------------------------------------------------------
+# 3. ISOLATED PER-USER RESCUE WORKER (Durable multi-step, zero timeout)
+# ---------------------------------------------------------------------------
+@inngest_client.create_function(
+    fn_id="rescue-user",
+    trigger=inngest.TriggerEvent(event="streekbat/rescue.requested"),
+    retries=3,
+    concurrency=[
+        inngest.Concurrency(limit=3),
+        inngest.Concurrency(limit=1, key="event.data.user_id"),
+    ],
+    on_failure=notify_admin_failure,
+)
+async def rescue_user(ctx: inngest.Context) -> dict:
+    user_id = int(ctx.event.data["user_id"])
+    reason = str(ctx.event.data.get("reason") or "Auto-rescue")
+    use_jitter = bool(ctx.event.data.get("jitter", False))
+    force = bool(ctx.event.data.get("force", False))
+    increment_metric("job_runs")
+
+    # Non-blocking jitter (0s Vercel compute cost)
+    if use_jitter:
+        delay = random.randint(3, 8) if is_dry_run() else random.randint(45, 180)
+        await ctx.step.sleep("human-jitter", timedelta(seconds=delay))
+
+    # Step A: Load user & fetch today's daily problem
+    def _fetch():
+        rdate = today_ist()
+        with get_db() as conn, conn.cursor() as cur:
+            cur.execute("SELECT * FROM users WHERE id=%s", (user_id,))
+            u = cur.fetchone()
+            if not u:
+                return {"skip": True, "reason": "user_not_found"}
+
+            lc_sess = decrypt_text(u["enc_session"])
+            csrf = decrypt_text(u["enc_csrf"])
+            daily = fetch_daily_problem(lc_sess, csrf)
+            maybe_update_refreshed_cookies(conn, u["id"], daily.get("refreshed_session"), daily.get("refreshed_csrf"))
+            run = ensure_daily_run(conn, u["id"], rdate, daily["slug"], daily["title"])
+
+            if daily["user_status"] == "Finish":
+                cur.execute(
+                    "UPDATE daily_runs SET status='ALREADY_SOLVED', updated_at=NOW() WHERE user_id=%s AND run_date=%s",
+                    (u["id"], rdate),
+                )
+                return {"skip": True, "reason": "ALREADY_SOLVED"}
+
+            if not force and run["status"] in ("RESCUED", "ALREADY_SOLVED", "USER_DECLINED"):
+                return {"skip": True, "reason": run["status"]}
+
+            lang = u.get("preferred_lang") or "python3"
+            starter = daily["snippets"].get(lang) or daily["snippets"].get("python3", "")
+            return {
+                "skip": False,
+                "user_id": u["id"],
+                "username": u["leetcode_username"],
+                "email": u["email"],
+                "chat_id": u["telegram_chat_id"],
+                "lang": lang,
+                "style_notes": u.get("style_notes") or "short variable names; zero comments",
+                "slug": daily["slug"],
+                "title": daily["title"],
+                "question_id": daily["question_id"],
+                "content": daily["content"],
+                "starter": starter,
+            }
+
+    ctx_data = await ctx.step.run("fetch-problem", _fetch)
+    if ctx_data.get("skip"):
+        return {"status": ctx_data["reason"]}
+
+    # Step B: Generate styled code via Groq
+    def _solve():
+        increment_metric("llm_calls")
+        return generate_styled_solution(
+            title=ctx_data["title"],
+            problem_html=ctx_data["content"],
+            starter_code=ctx_data["starter"],
+            lang=ctx_data["lang"],
+            style_notes=ctx_data["style_notes"],
+        )
+
+    code = await ctx.step.run("generate-solution", _solve)
+
+    # Step C: Submit to LeetCode & poll verdict
+    def _submit():
+        if is_dry_run():
+            return {"ok": True, "verdict": "DRY_RUN_ACCEPTED", "runtime": "0 ms", "memory": "0 MB"}
+        with get_db() as conn, conn.cursor() as cur:
+            cur.execute("SELECT enc_session, enc_csrf FROM users WHERE id=%s", (user_id,))
+            u = cur.fetchone()
+        return submit_and_poll(
+            decrypt_text(u["enc_session"]),
+            decrypt_text(u["enc_csrf"]),
+            ctx_data["slug"],
+            ctx_data["question_id"],
+            ctx_data["lang"],
+            code,
+        )
+
+    res = await ctx.step.run("submit-and-poll", _submit)
+
+    # Step D: Persist result
+    def _save():
+        rdate = today_ist()
+        ok = bool(res.get("ok") and res.get("verdict") in ("Accepted", "DRY_RUN_ACCEPTED"))
+        status = "RESCUED" if ok else "FAILED"
+        verdict = res.get("verdict") or res.get("error") or "UNKNOWN_ERROR"
+        with get_db() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE daily_runs
+                SET status=%s, reason=%s, submitted_code=%s, verdict=%s, runtime=%s, memory=%s, updated_at=NOW()
+                WHERE user_id=%s AND run_date=%s
+                """,
+                (status, reason, code, verdict, res.get("runtime"), res.get("memory"), user_id, rdate),
+            )
+        return {"status": status, "verdict": verdict}
+
+    saved = await ctx.step.run("save-result", _save)
+
+    # Step E: Notify user — and alert Admin immediately on FAILED verdict
+    async def _notify():
+        chat_id = ctx_data.get("chat_id")
+        if saved["status"] == "RESCUED":
+            if chat_id:
+                await send_telegram(
+                    chat_id,
+                    f"Streak saved! {ctx_data['title']} ({saved['verdict']}). Kal subah 8 baje full code review email aa jayega.",
+                )
+        else:
+            increment_metric("rescue_failures")
+            if chat_id:
+                await send_telegram(
+                    chat_id,
+                    f"Auto-rescue fail ho gaya ({saved['verdict']}). Admin ko alert bhej diya gaya hai; aap bhi manually check kar sakte hain.",
+                )
+            await send_admin_alert(
+                (
+                    f"[ADMIN ALERT] Rescue FAILED (Manual Action Needed)\n"
+                    f"User: {ctx_data['username']} ({ctx_data['email']})\n"
+                    f"Problem: {ctx_data['title']}\n"
+                    f"Verdict: {saved['verdict']}\n\n"
+                    f"Other users are unaffected. Tap below to retry or mark done after manual solve."
+                ),
+                buttons=[
+                    [
+                        {"text": "Retry Bot", "callback_data": f"admin_retry:{user_id}"},
+                        {"text": "Mark Manually Solved", "callback_data": f"admin_done:{user_id}"},
+                    ]
+                ],
+            )
+
+    await ctx.step.run("notify-outcome", _notify)
+    return {"status": saved["status"], "verdict": saved["verdict"]}
+
+
+# ---------------------------------------------------------------------------
+# 4. MORNING AUDIT EMAIL (8:00 AM IST) — Fan-out per user
+# ---------------------------------------------------------------------------
+@inngest_client.create_function(
+    fn_id="morning-email-dispatch",
+    trigger=inngest.TriggerCron(cron="TZ=Asia/Kolkata 0 8 * * *"),
+    retries=2,
+)
+async def morning_email_dispatch(ctx: inngest.Context) -> dict:
+    def _load_runs():
+        yesterday = today_ist() - timedelta(days=1)
+        with get_db() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT dr.id AS run_id, dr.user_id
+                FROM daily_runs dr
+                WHERE dr.run_date = %s AND dr.status = 'RESCUED' AND dr.emailed_at IS NULL
+                """,
+                (yesterday,),
+            )
+            return [dict(r) for r in cur.fetchall()]
+
+    rows = await ctx.step.run("load-unsent-runs", _load_runs)
+    increment_metric("job_runs")
+    if rows:
+        events = [
+            inngest.Event(name="streekbat/email.user", data={"run_id": r["run_id"], "user_id": r["user_id"]})
+            for r in rows
+        ]
+        await ctx.step.send_event("fan-out-emails", events)
+    return {"dispatched": len(rows)}
+
+
+@inngest_client.create_function(
+    fn_id="morning-email-user",
+    trigger=inngest.TriggerEvent(event="streekbat/email.user"),
+    retries=3,
+    concurrency=[inngest.Concurrency(limit=5)],
+    on_failure=notify_admin_failure,
+)
+async def morning_email_user(ctx: inngest.Context) -> dict:
+    run_id = int(ctx.event.data["run_id"])
+    increment_metric("job_runs")
+
+    def _load():
+        with get_db() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT dr.*, u.email, u.leetcode_username
+                FROM daily_runs dr
+                JOIN users u ON u.id = dr.user_id
+                WHERE dr.id = %s AND dr.emailed_at IS NULL
+                """,
+                (run_id,),
+            )
+            row = cur.fetchone()
+            return dict(row) if row else None
+
+    row = await ctx.step.run("load-run", _load)
+    if not row:
+        return {"status": "already_sent_or_missing"}
+
+    async def _send():
+        ok = await send_audit_email(
+            to_email=row["email"],
+            username=row["leetcode_username"],
+            problem_title=row["problem_title"] or row["problem_slug"],
+            problem_slug=row["problem_slug"],
+            reason=row["reason"] or "Auto-rescue triggered",
+            verdict=row["verdict"] or "Accepted",
+            runtime=row["runtime"] or "-",
+            memory=row["memory"] or "-",
+            submitted_code=row["submitted_code"] or "",
+        )
+        if not ok:
+            raise RuntimeError(f"Email delivery failed for {row['email']}")
+        increment_metric("emails_sent")
+        with get_db() as conn, conn.cursor() as cur:
+            cur.execute("UPDATE daily_runs SET emailed_at=NOW() WHERE id=%s", (run_id,))
+        return True
+
+    await ctx.step.run("send-email", _send)
+    return {"status": "sent", "email": row["email"]}
+
+
+# ---------------------------------------------------------------------------
+# 5. 40% CAPACITY EARLY-WARNING MONITOR (9:00 AM IST Daily)
+# ---------------------------------------------------------------------------
+@inngest_client.create_function(
+    fn_id="capacity-guardrail-monitor",
+    trigger=inngest.TriggerCron(cron="TZ=Asia/Kolkata 0 9 * * *"),
+    retries=2,
+)
+async def capacity_guardrail_monitor(ctx: inngest.Context) -> dict:
+    increment_metric("job_runs")
+    snapshot = await ctx.step.run("collect-capacity", get_capacity_snapshot)
+
+    send_always = os.getenv("CAPACITY_DAILY_DIGEST", "false").lower() == "true"
+    if snapshot["alerts"] or send_always:
+        lines = [f"[StreekBat Capacity Guardrail — {snapshot['date']}]"]
+        for name, info in snapshot["metrics"].items():
+            lines.append(f"- {name}: {info['used']} / {info['limit']} ({info['pct']}%) [{info['level']}]")
+        if snapshot["alerts"]:
+            lines.append("\nAction: Free-tier ceiling >= 40% reached. Plan upgrade before growth spikes.")
+        await ctx.step.run("send-capacity-alert", lambda: send_admin_alert("\n".join(lines)))
+
+    return snapshot
+
+
+ALL_FUNCTIONS = [
+    health_check_dispatch,
+    health_check_user,
+    cron_stage_remind,
+    cron_stage_busy_check,
+    cron_stage_grant_check,
+    cron_stage_auto_rescue,
+    process_stage_user,
+    rescue_user,
+    morning_email_dispatch,
+    morning_email_user,
+    capacity_guardrail_monitor,
+]
