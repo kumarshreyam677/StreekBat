@@ -1,6 +1,7 @@
+import json
 import os
 import random
-from datetime import timedelta
+from datetime import date, datetime, timedelta, timezone
 
 import inngest
 from dotenv import load_dotenv
@@ -26,6 +27,22 @@ inngest_client = inngest.Inngest(app_id="streekbat")
 
 def is_dry_run() -> bool:
     return os.getenv("DRY_RUN", "true").lower() == "true"
+
+
+def today_utc() -> date:
+    """Matches LeetCode's 00:00 UTC (05:30 AM IST) daily challenge rollover."""
+    return datetime.now(timezone.utc).date()
+
+
+def challenge_date(daily: dict) -> date:
+    """Prefer LeetCode's own challenge date if present; otherwise UTC date."""
+    raw = daily.get("date")
+    if isinstance(raw, str) and raw:
+        try:
+            return date.fromisoformat(raw[:10])
+        except ValueError:
+            pass
+    return today_utc()
 
 
 async def notify_admin_failure(ctx: inngest.Context) -> None:
@@ -134,7 +151,9 @@ async def health_check_user(ctx: inngest.Context) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# 2. DAILY STAGES (10:00, 10:30, 11:00, 11:30 PM IST) — Fan-out per user
+# 2. DAILY STAGES (IST Schedule, UTC Challenge Keys, Live Verification)
+#    10:00 PM Ask #1 | 10:30 PM Ask #2 | 11:00 PM Auto-Solve
+#    11:30 PM Silent Verify + Emergency Retry | 11:55 PM Silent Verify + Alert
 # ---------------------------------------------------------------------------
 async def _dispatch_stage(ctx: inngest.Context, stage: str) -> dict:
     def _load_ids():
@@ -172,21 +191,30 @@ async def cron_stage_busy_check(ctx: inngest.Context) -> dict:
 
 
 @inngest_client.create_function(
-    fn_id="cron-stage-grant-check",
-    trigger=inngest.TriggerCron(cron="TZ=Asia/Kolkata 0 23 * * *"),
-    retries=2,
-)
-async def cron_stage_grant_check(ctx: inngest.Context) -> dict:
-    return await _dispatch_stage(ctx, "grant_check")
-
-
-@inngest_client.create_function(
     fn_id="cron-stage-auto-rescue",
-    trigger=inngest.TriggerCron(cron="TZ=Asia/Kolkata 30 23 * * *"),
+    trigger=inngest.TriggerCron(cron="TZ=Asia/Kolkata 0 23 * * *"),
     retries=2,
 )
 async def cron_stage_auto_rescue(ctx: inngest.Context) -> dict:
     return await _dispatch_stage(ctx, "auto_rescue")
+
+
+@inngest_client.create_function(
+    fn_id="cron-stage-verify-retry",
+    trigger=inngest.TriggerCron(cron="TZ=Asia/Kolkata 30 23 * * *"),
+    retries=2,
+)
+async def cron_stage_verify_retry(ctx: inngest.Context) -> dict:
+    return await _dispatch_stage(ctx, "verify_retry")
+
+
+@inngest_client.create_function(
+    fn_id="cron-stage-final-audit",
+    trigger=inngest.TriggerCron(cron="TZ=Asia/Kolkata 55 23 * * *"),
+    retries=2,
+)
+async def cron_stage_final_audit(ctx: inngest.Context) -> dict:
+    return await _dispatch_stage(ctx, "final_audit")
 
 
 @inngest_client.create_function(
@@ -205,7 +233,6 @@ async def process_stage_user(ctx: inngest.Context) -> dict:
     increment_metric("job_runs")
 
     def _evaluate():
-        rdate = today_ist()
         with get_db() as conn, conn.cursor() as cur:
             cur.execute("SELECT * FROM users WHERE id=%s AND session_valid=TRUE", (user_id,))
             u = cur.fetchone()
@@ -214,16 +241,24 @@ async def process_stage_user(ctx: inngest.Context) -> dict:
 
             daily = fetch_daily_problem(decrypt_text(u["enc_session"]), decrypt_text(u["enc_csrf"]))
             maybe_update_refreshed_cookies(conn, u["id"], daily.get("refreshed_session"), daily.get("refreshed_csrf"))
+
+            rdate = challenge_date(daily)
             run = ensure_daily_run(conn, u["id"], rdate, daily["slug"], daily["title"])
 
+            # Source of truth = live LeetCode status (never let stale DB state override it)
             if daily["user_status"] == "Finish":
-                cur.execute("UPDATE daily_runs SET status='ALREADY_SOLVED', updated_at=NOW() WHERE id=%s", (run["id"],))
-                return {"action": "skip", "reason": "already_solved"}
+                if run["status"] != "RESCUED":
+                    cur.execute(
+                        "UPDATE daily_runs SET status='ALREADY_SOLVED', updated_at=NOW() WHERE id=%s",
+                        (run["id"],),
+                    )
+                return {"action": "skip", "reason": "already_solved_live"}
 
-            if run["status"] in ("USER_DECLINED", "RESCUED", "ALREADY_SOLVED"):
-                return {"action": "skip", "reason": run["status"]}
+            # Respect explicit user opt-out
+            if run["status"] == "USER_DECLINED":
+                return {"action": "skip", "reason": "USER_DECLINED"}
 
-            on_vacation = bool(u.get("vacation_until") and u["vacation_until"] >= rdate)
+            on_vacation = bool(u.get("vacation_until") and u["vacation_until"] >= today_ist())
 
             if stage == "remind" and not on_vacation:
                 cur.execute("UPDATE daily_runs SET status='REMINDED', updated_at=NOW() WHERE id=%s", (run["id"],))
@@ -231,22 +266,41 @@ async def process_stage_user(ctx: inngest.Context) -> dict:
 
             if stage == "busy_check" and not on_vacation:
                 cur.execute("UPDATE daily_runs SET status='BUSY_ASKED', updated_at=NOW() WHERE id=%s", (run["id"],))
-                return {"action": "busy_check", "chat_id": u["telegram_chat_id"], "title": daily["title"], "run_id": run["id"]}
-
-            if stage == "grant_check" and not on_vacation and run["status"] == "BUSY_ASKED":
-                cur.execute("UPDATE daily_runs SET status='GRANT_ASKED', updated_at=NOW() WHERE id=%s", (run["id"],))
-                return {"action": "grant_check", "chat_id": u["telegram_chat_id"], "run_id": run["id"]}
+                return {
+                    "action": "busy_check",
+                    "chat_id": u["telegram_chat_id"],
+                    "title": daily["title"],
+                    "run_id": run["id"],
+                }
 
             if stage == "auto_rescue":
-                if on_vacation or (
-                    u["auto_fallback_consent"] and run["status"] in ("PENDING", "REMINDED", "BUSY_ASKED", "GRANT_ASKED")
-                ):
+                if on_vacation or u["auto_fallback_consent"]:
                     reason = (
                         "Travel/Vacation mode active"
                         if on_vacation
-                        else "No response by 11:30 PM (onboarding fallback consent)"
+                        else "No response by 11:00 PM (auto-rescue)"
                     )
-                    return {"action": "trigger_rescue", "reason": reason}
+                    return {"action": "trigger_rescue", "reason": reason, "jitter": True}
+
+            if stage == "verify_retry":
+                if on_vacation or u["auto_fallback_consent"]:
+                    return {
+                        "action": "trigger_rescue",
+                        "reason": "11:30 PM silent verification found POTD still unsolved (emergency retry)",
+                        "jitter": False,
+                    }
+
+            if stage == "final_audit":
+                if on_vacation or u["auto_fallback_consent"]:
+                    return {
+                        "action": "escalate_admin",
+                        "username": u["leetcode_username"],
+                        "email": u["email"],
+                        "title": daily["title"],
+                        "run_date": rdate.isoformat(),
+                        "last_status": run.get("status"),
+                        "last_verdict": run.get("verdict"),
+                    }
 
             return {"action": "skip", "reason": "no_match"}
 
@@ -275,20 +329,6 @@ async def process_stage_user(ctx: inngest.Context) -> dict:
                 ],
             ),
         )
-    elif act == "grant_check":
-        await ctx.step.run(
-            "send-grant-check",
-            lambda: send_telegram(
-                decision["chat_id"],
-                "11:00 PM Final Prompt: Koi response nahi mila. Kya hum aapka session access karke streak bacha dein?",
-                buttons=[
-                    [
-                        {"text": "Grant Access", "callback_data": f"grant_yes:{decision['run_id']}"},
-                        {"text": "Deny", "callback_data": f"grant_no:{decision['run_id']}"},
-                    ]
-                ],
-            ),
-        )
     elif act == "trigger_rescue":
         await ctx.step.send_event(
             "enqueue-rescue",
@@ -297,9 +337,29 @@ async def process_stage_user(ctx: inngest.Context) -> dict:
                 data={
                     "user_id": user_id,
                     "reason": decision["reason"],
-                    "jitter": True,
-                    "force": False,
+                    "jitter": bool(decision.get("jitter", True)),
+                    "force": True,
                 },
+            ),
+        )
+    elif act == "escalate_admin":
+        await ctx.step.run(
+            "escalate-admin",
+            lambda: send_admin_alert(
+                (
+                    f"[CRITICAL 11:55 PM AUDIT] Streak Still Unsolved on LeetCode!\n"
+                    f"User: {decision['username']} ({decision['email']})\n"
+                    f"Challenge Date (UTC): {decision['run_date']}\n"
+                    f"Problem: {decision['title']}\n"
+                    f"Last DB Status: {decision['last_status']} | Verdict: {decision['last_verdict']}\n\n"
+                    f"Window stays open until 5:30 AM IST. Step in manually or tap Retry below."
+                ),
+                buttons=[
+                    [
+                        {"text": "Retry Bot", "callback_data": f"admin_retry:{user_id}"},
+                        {"text": "Mark Manually Solved", "callback_data": f"admin_done:{user_id}"},
+                    ]
+                ],
             ),
         )
 
@@ -331,9 +391,8 @@ async def rescue_user(ctx: inngest.Context) -> dict:
         delay = random.randint(3, 8) if is_dry_run() else random.randint(45, 180)
         await ctx.step.sleep("human-jitter", timedelta(seconds=delay))
 
-    # Step A: Load user & fetch today's daily problem
+    # Step A: Load user & fetch today's active UTC daily problem
     def _fetch():
-        rdate = today_ist()
         with get_db() as conn, conn.cursor() as cur:
             cur.execute("SELECT * FROM users WHERE id=%s", (user_id,))
             u = cur.fetchone()
@@ -344,23 +403,28 @@ async def rescue_user(ctx: inngest.Context) -> dict:
             csrf = decrypt_text(u["enc_csrf"])
             daily = fetch_daily_problem(lc_sess, csrf)
             maybe_update_refreshed_cookies(conn, u["id"], daily.get("refreshed_session"), daily.get("refreshed_csrf"))
+
+            rdate = challenge_date(daily)
             run = ensure_daily_run(conn, u["id"], rdate, daily["slug"], daily["title"])
 
+            # Live LeetCode check is the single source of truth
             if daily["user_status"] == "Finish":
-                cur.execute(
-                    "UPDATE daily_runs SET status='ALREADY_SOLVED', updated_at=NOW() WHERE user_id=%s AND run_date=%s",
-                    (u["id"], rdate),
-                )
+                if run["status"] != "RESCUED":
+                    cur.execute(
+                        "UPDATE daily_runs SET status='ALREADY_SOLVED', updated_at=NOW() WHERE id=%s",
+                        (run["id"],),
+                    )
                 return {"skip": True, "reason": "ALREADY_SOLVED"}
 
-            if not force and run["status"] in ("RESCUED", "ALREADY_SOLVED", "USER_DECLINED"):
-                return {"skip": True, "reason": run["status"]}
+            if not force and run["status"] == "USER_DECLINED":
+                return {"skip": True, "reason": "USER_DECLINED"}
 
             lang = u.get("preferred_lang") or "python3"
             starter = daily["snippets"].get(lang) or daily["snippets"].get("python3", "")
             return {
                 "skip": False,
                 "user_id": u["id"],
+                "run_date": rdate.isoformat(),
                 "username": u["leetcode_username"],
                 "email": u["email"],
                 "chat_id": u["telegram_chat_id"],
@@ -408,9 +472,9 @@ async def rescue_user(ctx: inngest.Context) -> dict:
 
     res = await ctx.step.run("submit-and-poll", _submit)
 
-    # Step D: Persist result
+    # Step D: Persist result using the exact run_date captured in _fetch()
     def _save():
-        rdate = today_ist()
+        rdate = date.fromisoformat(ctx_data["run_date"])
         ok = bool(res.get("ok") and res.get("verdict") in ("Accepted", "DRY_RUN_ACCEPTED"))
         status = "RESCUED" if ok else "FAILED"
         verdict = res.get("verdict") or res.get("error") or "UNKNOWN_ERROR"
@@ -473,7 +537,8 @@ async def rescue_user(ctx: inngest.Context) -> dict:
 )
 async def morning_email_dispatch(ctx: inngest.Context) -> dict:
     def _load_runs():
-        yesterday = today_ist() - timedelta(days=1)
+        # At 8:00 AM IST (02:30 UTC), yesterday in UTC is the just-completed LeetCode day
+        yesterday = today_utc() - timedelta(days=1)
         with get_db() as conn, conn.cursor() as cur:
             cur.execute(
                 """
@@ -521,7 +586,6 @@ async def morning_email_user(ctx: inngest.Context) -> dict:
             row = cur.fetchone()
             if not row:
                 return None
-            import json
             return json.loads(json.dumps(dict(row), default=str))
 
     row = await ctx.step.run("load-run", _load)
@@ -580,8 +644,9 @@ ALL_FUNCTIONS = [
     health_check_user,
     cron_stage_remind,
     cron_stage_busy_check,
-    cron_stage_grant_check,
     cron_stage_auto_rescue,
+    cron_stage_verify_retry,
+    cron_stage_final_audit,
     process_stage_user,
     rescue_user,
     morning_email_dispatch,
