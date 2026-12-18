@@ -15,7 +15,7 @@ from db import (
     maybe_update_refreshed_cookies,
     today_ist,
 )
-from emailer import send_audit_email
+from emailer import send_admin_escalation_email, send_audit_email
 from leetcode_client import (
     check_session_health,
     fetch_daily_problem,
@@ -83,14 +83,18 @@ async def notify_admin_failure(ctx: inngest.Context) -> None:
     err_msg = err_info.get("message", "Unknown error") if isinstance(err_info, dict) else str(err_info)
     user_id = orig_data.get("user_id")
 
-    handle = f"user_id={user_id}"
+    username = f"user_id={user_id}" if user_id else "unknown"
+    user_email = ""
+    handle = username
     if user_id:
         try:
             with get_db() as conn, conn.cursor() as cur:
                 cur.execute("SELECT leetcode_username, email FROM users WHERE id=%s", (user_id,))
                 row = cur.fetchone()
                 if row:
-                    handle = f"{row['leetcode_username']} ({row['email']})"
+                    username = row["leetcode_username"] or username
+                    user_email = row["email"] or ""
+                    handle = f"{username} ({user_email})" if user_email else username
         except Exception:
             pass
 
@@ -113,6 +117,21 @@ async def notify_admin_failure(ctx: inngest.Context) -> None:
         ),
         buttons=buttons,
     )
+
+    try:
+        sent = await send_admin_escalation_email(
+            alert_title=f"Worker Failure: {fn_id}",
+            username=username,
+            user_email=user_email,
+            run_date=today_utc().isoformat(),
+            last_status="WORKER_CRASHED",
+            last_verdict=fn_id,
+            details=err_msg[:1000],
+        )
+        if sent:
+            increment_metric("emails_sent")
+    except Exception:
+        pass
 
 
 # ---------------------------------------------------------------------------
@@ -294,6 +313,10 @@ async def process_stage_user(ctx: inngest.Context) -> dict:
                     "action": "session_expired",
                     "chat_id": u["telegram_chat_id"],
                     "username": u["leetcode_username"],
+                    "email": u["email"],
+                    "title": daily["title"],
+                    "slug": daily["slug"],
+                    "run_date": rdate.isoformat(),
                 }
 
             if run["status"] == "USER_DECLINED":
@@ -338,6 +361,7 @@ async def process_stage_user(ctx: inngest.Context) -> dict:
                         "username": u["leetcode_username"],
                         "email": u["email"],
                         "title": daily["title"],
+                        "slug": daily["slug"],
                         "run_date": rdate.isoformat(),
                         "last_status": run.get("status"),
                         "last_verdict": run.get("verdict"),
@@ -348,14 +372,33 @@ async def process_stage_user(ctx: inngest.Context) -> dict:
     decision = await ctx.step.run("evaluate-user-stage", _evaluate)
     act = decision["action"]
 
-    if act == "session_expired" and decision.get("chat_id"):
-        await ctx.step.run(
-            "notify-expired-stage",
-            lambda: send_telegram(
-                decision["chat_id"],
-                "Alert: Aapka LeetCode session expire ho gaya hai. Chrome extension se refresh kar lijiye warna streak rescue nahi ho payega.",
-            ),
-        )
+    if act == "session_expired":
+        if decision.get("chat_id"):
+            await ctx.step.run(
+                "notify-expired-stage",
+                lambda: send_telegram(
+                    decision["chat_id"],
+                    "Alert: Aapka LeetCode session expire ho gaya hai. Chrome extension se refresh kar lijiye warna streak rescue nahi ho payega.",
+                ),
+            )
+        if stage == "final_audit":
+            async def _send_expired_audit_email():
+                ok = await send_admin_escalation_email(
+                    alert_title="CRITICAL 11:55 PM Audit — Session Expired & Unsolved",
+                    username=decision["username"],
+                    user_email=decision.get("email", ""),
+                    problem_title=decision.get("title", ""),
+                    problem_slug=decision.get("slug", ""),
+                    run_date=decision.get("run_date", ""),
+                    last_status="SESSION_EXPIRED",
+                    last_verdict="Cookie invalid at 11:55 PM",
+                    details="User session expired before 11:55 PM final audit and public profile shows POTD still unsolved.",
+                )
+                if ok:
+                    increment_metric("emails_sent")
+                return {"email_sent": ok}
+
+            await ctx.step.run("escalate-expired-email", _send_expired_audit_email)
     elif act == "remind":
         await ctx.step.run(
             "send-remind",
@@ -411,6 +454,27 @@ async def process_stage_user(ctx: inngest.Context) -> dict:
                 ],
             ),
         )
+
+        async def _send_escalation_email():
+            ok = await send_admin_escalation_email(
+                alert_title="CRITICAL 11:55 PM Audit — Streak Unsolved",
+                username=decision["username"],
+                user_email=decision["email"],
+                problem_title=decision["title"],
+                problem_slug=decision.get("slug", ""),
+                run_date=decision["run_date"],
+                last_status=str(decision.get("last_status") or "-"),
+                last_verdict=str(decision.get("last_verdict") or "-"),
+                details=(
+                    "11:55 PM IST live verification confirmed today's LeetCode POTD is still unsolved "
+                    "after both 11:00 PM auto-rescue and 11:30 PM emergency retry."
+                ),
+            )
+            if ok:
+                increment_metric("emails_sent")
+            return {"email_sent": ok}
+
+        await ctx.step.run("escalate-admin-email", _send_escalation_email)
 
     return decision
 
