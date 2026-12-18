@@ -16,9 +16,15 @@ from db import (
     today_ist,
 )
 from emailer import send_audit_email
-from leetcode_client import check_session_health, fetch_daily_problem, submit_and_poll
+from leetcode_client import (
+    check_session_health,
+    fetch_daily_problem,
+    run_code_and_poll,
+    submit_and_poll,
+    verify_daily_solved_public,
+)
 from notify import send_admin_alert, send_telegram
-from solver import generate_styled_solution
+from solver import generate_styled_solution, repair_solution
 
 load_dotenv()
 
@@ -43,6 +49,27 @@ def challenge_date(daily: dict) -> date:
         except ValueError:
             pass
     return today_utc()
+
+
+def _format_lc_feedback(res: dict) -> str:
+    parts = []
+    if res.get("verdict"):
+        parts.append(f"Verdict: {res['verdict']}")
+    if res.get("compile_error"):
+        parts.append(f"Compile Error:\n{str(res['compile_error'])[:800]}")
+    if res.get("runtime_error"):
+        parts.append(f"Runtime Error:\n{str(res['runtime_error'])[:800]}")
+    if res.get("total_correct") is not None and res.get("total_testcases") is not None:
+        parts.append(f"Passed: {res['total_correct']} / {res['total_testcases']} testcases")
+    if res.get("last_testcase"):
+        parts.append(f"Failing Testcase:\n{str(res['last_testcase'])[:500]}")
+    if res.get("code_output") not in (None, ""):
+        parts.append(f"Your Output: {str(res['code_output'])[:300]}")
+    if res.get("expected_output") not in (None, ""):
+        parts.append(f"Expected Output: {str(res['expected_output'])[:300]}")
+    if res.get("error"):
+        parts.append(f"Error: {str(res['error'])[:300]}")
+    return "\n".join(parts) or "Unknown failure"
 
 
 async def notify_admin_failure(ctx: inngest.Context) -> None:
@@ -245,8 +272,14 @@ async def process_stage_user(ctx: inngest.Context) -> dict:
             rdate = challenge_date(daily)
             run = ensure_daily_run(conn, u["id"], rdate, daily["slug"], daily["title"])
 
-            # Source of truth = live LeetCode status (never let stale DB state override it)
-            if daily["user_status"] == "Finish":
+            # Independent public username check (true profile verification)
+            solved_live = daily["user_status"] == "Finish"
+            if not solved_live and (stage in ("verify_retry", "final_audit") or not daily.get("is_signed_in")):
+                pub = verify_daily_solved_public(u["leetcode_username"], daily["slug"], rdate.isoformat())
+                if pub.get("ok") and pub.get("solved"):
+                    solved_live = True
+
+            if solved_live:
                 if run["status"] != "RESCUED":
                     cur.execute(
                         "UPDATE daily_runs SET status='ALREADY_SOLVED', updated_at=NOW() WHERE id=%s",
@@ -254,7 +287,15 @@ async def process_stage_user(ctx: inngest.Context) -> dict:
                     )
                 return {"action": "skip", "reason": "already_solved_live"}
 
-            # Respect explicit user opt-out
+            # Detect dead cookie immediately instead of running doomed rescues
+            if not daily.get("is_signed_in"):
+                cur.execute("UPDATE users SET session_valid=FALSE, updated_at=NOW() WHERE id=%s", (u["id"],))
+                return {
+                    "action": "session_expired",
+                    "chat_id": u["telegram_chat_id"],
+                    "username": u["leetcode_username"],
+                }
+
             if run["status"] == "USER_DECLINED":
                 return {"action": "skip", "reason": "USER_DECLINED"}
 
@@ -307,7 +348,15 @@ async def process_stage_user(ctx: inngest.Context) -> dict:
     decision = await ctx.step.run("evaluate-user-stage", _evaluate)
     act = decision["action"]
 
-    if act == "remind":
+    if act == "session_expired" and decision.get("chat_id"):
+        await ctx.step.run(
+            "notify-expired-stage",
+            lambda: send_telegram(
+                decision["chat_id"],
+                "Alert: Aapka LeetCode session expire ho gaya hai. Chrome extension se refresh kar lijiye warna streak rescue nahi ho payega.",
+            ),
+        )
+    elif act == "remind":
         await ctx.step.run(
             "send-remind",
             lambda: send_telegram(
@@ -367,12 +416,13 @@ async def process_stage_user(ctx: inngest.Context) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# 3. ISOLATED PER-USER RESCUE WORKER (Durable multi-step, zero timeout)
+# 3. ISOLATED PER-USER RESCUE WORKER
+#    Safe pipeline: Generate -> Run Code (max 2) -> Cooldown -> Submit (max 2)
 # ---------------------------------------------------------------------------
 @inngest_client.create_function(
     fn_id="rescue-user",
     trigger=inngest.TriggerEvent(event="streekbat/rescue.requested"),
-    retries=3,
+    retries=2,
     concurrency=[
         inngest.Concurrency(limit=3),
         inngest.Concurrency(limit=1, key="event.data.user_id"),
@@ -386,7 +436,6 @@ async def rescue_user(ctx: inngest.Context) -> dict:
     force = bool(ctx.event.data.get("force", False))
     increment_metric("job_runs")
 
-    # Non-blocking jitter (0s Vercel compute cost)
     if use_jitter:
         delay = random.randint(3, 8) if is_dry_run() else random.randint(45, 180)
         await ctx.step.sleep("human-jitter", timedelta(seconds=delay))
@@ -407,14 +456,27 @@ async def rescue_user(ctx: inngest.Context) -> dict:
             rdate = challenge_date(daily)
             run = ensure_daily_run(conn, u["id"], rdate, daily["slug"], daily["title"])
 
-            # Live LeetCode check is the single source of truth
-            if daily["user_status"] == "Finish":
+            solved_live = daily["user_status"] == "Finish"
+            if not solved_live:
+                pub = verify_daily_solved_public(u["leetcode_username"], daily["slug"], rdate.isoformat())
+                if pub.get("ok") and pub.get("solved"):
+                    solved_live = True
+
+            if solved_live:
                 if run["status"] != "RESCUED":
                     cur.execute(
                         "UPDATE daily_runs SET status='ALREADY_SOLVED', updated_at=NOW() WHERE id=%s",
                         (run["id"],),
                     )
                 return {"skip": True, "reason": "ALREADY_SOLVED"}
+
+            if not daily.get("is_signed_in"):
+                cur.execute("UPDATE users SET session_valid=FALSE, updated_at=NOW() WHERE id=%s", (u["id"],))
+                return {
+                    "skip": True,
+                    "reason": "SESSION_EXPIRED",
+                    "chat_id": u["telegram_chat_id"],
+                }
 
             if not force and run["status"] == "USER_DECLINED":
                 return {"skip": True, "reason": "USER_DECLINED"}
@@ -434,15 +496,61 @@ async def rescue_user(ctx: inngest.Context) -> dict:
                 "title": daily["title"],
                 "question_id": daily["question_id"],
                 "content": daily["content"],
+                "example_testcases": daily.get("example_testcases") or "",
                 "starter": starter,
             }
 
     ctx_data = await ctx.step.run("fetch-problem", _fetch)
     if ctx_data.get("skip"):
+        if ctx_data["reason"] == "SESSION_EXPIRED" and ctx_data.get("chat_id"):
+            await ctx.step.run(
+                "notify-session-expired",
+                lambda: send_telegram(
+                    ctx_data["chat_id"],
+                    "Alert: Aapka LeetCode session expire ho gaya hai, isliye auto-rescue nahi chal saka. Chrome extension se refresh kar lijiye.",
+                ),
+            )
         return {"status": ctx_data["reason"]}
 
-    # Step B: Generate styled code via Groq
-    def _solve():
+    def _run_sample(candidate_code: str) -> dict:
+        with get_db() as conn, conn.cursor() as cur:
+            cur.execute("SELECT enc_session, enc_csrf FROM users WHERE id=%s", (user_id,))
+            u = cur.fetchone()
+            out = run_code_and_poll(
+                decrypt_text(u["enc_session"]),
+                decrypt_text(u["enc_csrf"]),
+                ctx_data["slug"],
+                ctx_data["question_id"],
+                ctx_data["lang"],
+                candidate_code,
+                ctx_data["example_testcases"],
+            )
+            maybe_update_refreshed_cookies(conn, user_id, out.get("refreshed_session"), out.get("refreshed_csrf"))
+            if out.get("auth_expired"):
+                cur.execute("UPDATE users SET session_valid=FALSE, updated_at=NOW() WHERE id=%s", (user_id,))
+            return out
+
+    def _submit_code(candidate_code: str) -> dict:
+        if is_dry_run():
+            return {"ok": True, "verdict": "DRY_RUN_ACCEPTED", "runtime": "0 ms", "memory": "0 MB"}
+        with get_db() as conn, conn.cursor() as cur:
+            cur.execute("SELECT enc_session, enc_csrf FROM users WHERE id=%s", (user_id,))
+            u = cur.fetchone()
+            out = submit_and_poll(
+                decrypt_text(u["enc_session"]),
+                decrypt_text(u["enc_csrf"]),
+                ctx_data["slug"],
+                ctx_data["question_id"],
+                ctx_data["lang"],
+                candidate_code,
+            )
+            maybe_update_refreshed_cookies(conn, user_id, out.get("refreshed_session"), out.get("refreshed_csrf"))
+            if out.get("auth_expired"):
+                cur.execute("UPDATE users SET session_valid=FALSE, updated_at=NOW() WHERE id=%s", (user_id,))
+            return out
+
+    # Step B: Initial styled solution
+    def _solve_initial():
         increment_metric("llm_calls")
         return generate_styled_solution(
             title=ctx_data["title"],
@@ -452,27 +560,91 @@ async def rescue_user(ctx: inngest.Context) -> dict:
             style_notes=ctx_data["style_notes"],
         )
 
-    code = await ctx.step.run("generate-solution", _solve)
+    code = await ctx.step.run("generate-solution", _solve_initial)
+    res = None
+    ran_sample = False
 
-    # Step C: Submit to LeetCode & poll verdict
-    def _submit():
-        if is_dry_run():
-            return {"ok": True, "verdict": "DRY_RUN_ACCEPTED", "runtime": "0 ms", "memory": "0 MB"}
-        with get_db() as conn, conn.cursor() as cur:
-            cur.execute("SELECT enc_session, enc_csrf FROM users WHERE id=%s", (user_id,))
-            u = cur.fetchone()
-        return submit_and_poll(
-            decrypt_text(u["enc_session"]),
-            decrypt_text(u["enc_csrf"]),
-            ctx_data["slug"],
-            ctx_data["question_id"],
-            ctx_data["lang"],
-            code,
-        )
+    # Step C: Pre-submit Run Code check + max 1 sample repair (protects /submit/)
+    if not is_dry_run() and ctx_data.get("example_testcases"):
+        ran_sample = True
+        run1 = await ctx.step.run("run-code-1", lambda: _run_sample(code))
+        if run1.get("auth_expired"):
+            res = {"ok": False, "verdict": "SESSION_EXPIRED", "error": "Session expired during Run Code"}
+        elif run1.get("ok") and not run1.get("passed"):
+            fb1 = _format_lc_feedback(run1)
+            verdict1 = run1.get("verdict") or "Sample Failed"
 
-    res = await ctx.step.run("submit-and-poll", _submit)
+            def _repair_run():
+                increment_metric("llm_calls")
+                return repair_solution(
+                    title=ctx_data["title"],
+                    problem_html=ctx_data["content"],
+                    starter_code=ctx_data["starter"],
+                    lang=ctx_data["lang"],
+                    style_notes=ctx_data["style_notes"],
+                    previous_code=code,
+                    verdict=verdict1,
+                    feedback=fb1,
+                )
 
-    # Step D: Persist result using the exact run_date captured in _fetch()
+            code = await ctx.step.run("repair-after-run-1", _repair_run)
+            await ctx.step.sleep("cooldown-run-2", timedelta(seconds=random.randint(25, 40)))
+            run2 = await ctx.step.run("run-code-2", lambda: _run_sample(code))
+
+            # Hard guard: never call /submit/ if code still does not compile
+            if run2.get("auth_expired"):
+                res = {"ok": False, "verdict": "SESSION_EXPIRED", "error": "Session expired during Run Code"}
+            elif run2.get("ok") and not run2.get("passed") and (
+                run2.get("compile_error") or "Compile Error" in str(run2.get("verdict", ""))
+            ):
+                res = {
+                    "ok": False,
+                    "verdict": run2.get("verdict") or "Compile Error",
+                    "error": _format_lc_feedback(run2)[:300],
+                }
+
+    # Step D: Submit Attempt #1 (after human-like cooldown if Run Code was called)
+    if res is None:
+        if ran_sample:
+            await ctx.step.sleep("pre-submit-cooldown", timedelta(seconds=random.randint(15, 25)))
+        res = await ctx.step.run("submit-and-poll-1", lambda: _submit_code(code))
+
+        # Step D2: If judge rejected (TLE / WA / RE / CE), run 1 targeted repair + 1 final submit
+        fixable_verdicts = {
+            "Wrong Answer",
+            "Time Limit Exceeded",
+            "Runtime Error",
+            "Compile Error",
+            "Memory Limit Exceeded",
+        }
+        if (
+            not is_dry_run()
+            and res.get("ok")
+            and res.get("verdict") in fixable_verdicts
+            and not res.get("auth_expired")
+            and not res.get("rate_limited")
+        ):
+            fb_sub = _format_lc_feedback(res)
+            verdict_sub = res.get("verdict") or "Failed"
+
+            def _repair_submit():
+                increment_metric("llm_calls")
+                return repair_solution(
+                    title=ctx_data["title"],
+                    problem_html=ctx_data["content"],
+                    starter_code=ctx_data["starter"],
+                    lang=ctx_data["lang"],
+                    style_notes=ctx_data["style_notes"],
+                    previous_code=code,
+                    verdict=verdict_sub,
+                    feedback=fb_sub,
+                )
+
+            code = await ctx.step.run("repair-after-submit-1", _repair_submit)
+            await ctx.step.sleep("cooldown-submit-2", timedelta(seconds=random.randint(35, 55)))
+            res = await ctx.step.run("submit-and-poll-2", lambda: _submit_code(code))
+
+    # Step E: Persist result using exact UTC run_date captured in _fetch()
     def _save():
         rdate = date.fromisoformat(ctx_data["run_date"])
         ok = bool(res.get("ok") and res.get("verdict") in ("Accepted", "DRY_RUN_ACCEPTED"))
@@ -491,7 +663,7 @@ async def rescue_user(ctx: inngest.Context) -> dict:
 
     saved = await ctx.step.run("save-result", _save)
 
-    # Step E: Notify user — and alert Admin immediately on FAILED verdict
+    # Step F: Notify user — and alert Admin immediately on FAILED verdict
     async def _notify():
         chat_id = ctx_data.get("chat_id")
         if saved["status"] == "RESCUED":
@@ -537,7 +709,6 @@ async def rescue_user(ctx: inngest.Context) -> dict:
 )
 async def morning_email_dispatch(ctx: inngest.Context) -> dict:
     def _load_runs():
-        # At 8:00 AM IST (02:30 UTC), yesterday in UTC is the just-completed LeetCode day
         yesterday = today_utc() - timedelta(days=1)
         with get_db() as conn, conn.cursor() as cur:
             cur.execute(
