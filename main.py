@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 import os
 
 import inngest
@@ -10,7 +11,12 @@ from pydantic import BaseModel
 from crypto import encrypt_text
 from db import get_capacity_snapshot, get_db, today_ist
 from leetcode_client import check_session_health
-from notify import answer_callback, get_admin_chat_id, send_telegram
+from notify import (
+    answer_callback,
+    get_admin_chat_id,
+    remove_telegram_buttons,
+    send_telegram,
+)
 from workflows import ALL_FUNCTIONS, inngest_client, is_dry_run
 
 load_dotenv()
@@ -23,6 +29,10 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+def today_utc():
+    return datetime.now(timezone.utc).date()
 
 
 def verify_secret(x_cron_secret: str | None):
@@ -42,7 +52,12 @@ class ConnectPayload(BaseModel):
 
 @app.get("/health")
 def health_ping():
-    return {"status": "ok", "dry_run": is_dry_run(), "ist_date": str(today_ist())}
+    return {
+        "status": "ok",
+        "dry_run": is_dry_run(),
+        "ist_date": str(today_ist()),
+        "utc_date": str(today_utc()),
+    }
 
 
 @app.post("/connect")
@@ -95,18 +110,30 @@ async def telegram_webhook(req: Request):
     if not cb:
         return {"ok": True}
 
-    cb_id = cb["id"]
-    chat_id = cb["message"]["chat"]["id"]
-    action, ref = cb["data"].split(":", 1)
+    cb_id = cb.get("id", "")
+    msg = cb.get("message") or {}
+    chat_id = (msg.get("chat") or {}).get("id")
+    message_id = msg.get("message_id")
+    raw_data = cb.get("data", "")
 
-    await answer_callback(cb_id)
+    if not chat_id or ":" not in raw_data:
+        await answer_callback(cb_id)
+        return {"ok": True}
 
-    # Admin-only manual override buttons
+    action, ref = raw_data.split(":", 1)
+    rdate = today_utc()
+
+    # 1. Admin-only manual override buttons
     if action in ("admin_retry", "admin_done"):
         if chat_id != get_admin_chat_id():
+            await answer_callback(cb_id, text="Unauthorized", show_alert=True)
             return {"ok": False, "error": "unauthorized"}
+
         target_uid = int(ref)
+        await remove_telegram_buttons(chat_id, message_id)
+
         if action == "admin_retry":
+            await answer_callback(cb_id, text="Retry queued")
             await inngest_client.send(
                 inngest.Event(
                     name="streekbat/rescue.requested",
@@ -120,56 +147,141 @@ async def telegram_webhook(req: Request):
             )
             await send_telegram(chat_id, f"Retry queued for user_id={target_uid}.")
         else:
-            rdate = today_ist()
+            await answer_callback(cb_id, text="Marked solved")
             with get_db() as conn, conn.cursor() as cur:
                 cur.execute(
                     """
                     UPDATE daily_runs
-                    SET status='RESCUED', reason='Solved manually by admin', verdict='Manual', updated_at=NOW()
+                    SET status='ALREADY_SOLVED',
+                        reason='Solved manually by admin',
+                        verdict='Manual',
+                        updated_at=NOW()
                     WHERE user_id=%s AND run_date=%s
                     """,
                     (target_uid, rdate),
                 )
-            await send_telegram(chat_id, f"Marked user_id={target_uid} as manually solved for {rdate}.")
+                updated = cur.rowcount
+            if updated:
+                await send_telegram(
+                    chat_id,
+                    f"Marked user_id={target_uid} as manually solved for UTC {rdate}.",
+                )
+            else:
+                await send_telegram(
+                    chat_id,
+                    f"No daily_runs row found for user_id={target_uid} on UTC {rdate}.",
+                )
         return {"ok": True, "action": action}
 
+    # 2. Test buttons
     if ref == "test":
-        msg = "Test mode: Yes click hua!" if action.endswith("yes") else "Test mode: No click hua!"
-        await send_telegram(chat_id, msg)
+        await remove_telegram_buttons(chat_id, message_id)
+        await answer_callback(cb_id, text="Test click received")
+        await send_telegram(chat_id, f"Test mode: {action} click hua!")
         return {"ok": True, "action": action, "test": True}
 
+    # 3. User lookup
     with get_db() as conn, conn.cursor() as cur:
-        cur.execute("SELECT * FROM users WHERE telegram_chat_id=%s", (chat_id,))
+        cur.execute("SELECT id FROM users WHERE telegram_chat_id=%s", (chat_id,))
         user = cur.fetchone()
 
     if not user:
+        await remove_telegram_buttons(chat_id, message_id)
+        await answer_callback(cb_id, text="Account not linked")
         await send_telegram(chat_id, "Account nahi mila. Please pehle StreekBat par connect kijiye.")
         return {"ok": False}
 
-    rdate = today_ist()
-    if action in ("busy_yes", "grant_yes"):
-        reason = "User confirmed busy at 10:30 PM" if action == "busy_yes" else "User granted access at 11:00 PM"
-        await inngest_client.send(
-            inngest.Event(
-                name="streekbat/rescue.requested",
-                data={
-                    "user_id": int(user["id"]),
-                    "reason": reason,
-                    "jitter": False,
-                    "force": False,
-                },
-            )
-        )
-        await send_telegram(chat_id, "Thik hai, agent background mein aapka streak rescue kar raha hai...")
-    elif action in ("busy_no", "grant_no"):
-        with get_db() as conn, conn.cursor() as cur:
-            cur.execute(
-                "UPDATE daily_runs SET status='USER_DECLINED', updated_at=NOW() WHERE user_id=%s AND run_date=%s",
-                (user["id"], rdate),
-            )
-        await send_telegram(chat_id, "Done! Aaj ka auto-rescue cancel kar diya gaya hai. All the best!")
+    user_id = int(user["id"])
 
-    return {"ok": True, "action": action}
+    # Map button actions -> target DB status
+    action_to_status = {
+        "busy_yes": "RESCUE_QUEUED",
+        "grant_yes": "RESCUE_QUEUED",
+        "busy_snooze": "USER_PROMISED",
+        "busy_skip": "USER_DECLINED",
+        "busy_no": "USER_DECLINED",
+        "grant_no": "USER_DECLINED",
+    }
+    target_status = action_to_status.get(action)
+    if not target_status:
+        await answer_callback(cb_id)
+        return {"ok": True, "ignored": action}
+
+    # 4. Single universal rule: buttons ONLY work while status == 'BUSY_ASKED' for today's UTC run.
+    # Atomic UPDATE prevents double-taps and 10:50 PM cleanup races across all users.
+    with get_db() as conn, conn.cursor() as cur:
+        if ref.isdigit():
+            cur.execute(
+                """
+                UPDATE daily_runs
+                SET status=%s, updated_at=NOW()
+                WHERE id=%s AND user_id=%s AND run_date=%s AND status='BUSY_ASKED'
+                RETURNING id
+                """,
+                (target_status, int(ref), user_id, rdate),
+            )
+        else:
+            cur.execute(
+                """
+                UPDATE daily_runs
+                SET status=%s, updated_at=NOW()
+                WHERE user_id=%s AND run_date=%s AND status='BUSY_ASKED'
+                RETURNING id
+                """,
+                (target_status, user_id, rdate),
+            )
+        locked_row = cur.fetchone()
+
+    # Always remove buttons from the tapped message
+    await remove_telegram_buttons(chat_id, message_id)
+
+    if not locked_row:
+        await answer_callback(cb_id, text="This check is already closed.")
+        return {"ok": True, "stale": True, "action": action}
+
+    run_id = int(locked_row["id"])
+
+    # 5. Execute the locked user choice
+    if target_status == "RESCUE_QUEUED":
+        try:
+            await inngest_client.send(
+                inngest.Event(
+                    name="streekbat/rescue.requested",
+                    data={
+                        "user_id": user_id,
+                        "reason": "User confirmed busy at 10:30 PM",
+                        "jitter": False,
+                        "force": True,
+                    },
+                )
+            )
+        except Exception:
+            with get_db() as conn, conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE daily_runs SET status='FAILED', updated_at=NOW() WHERE id=%s",
+                    (run_id,),
+                )
+            await answer_callback(cb_id, text="Queue failed, will retry at 11 PM")
+            raise
+
+        await answer_callback(cb_id, text="StreekBat triggered!")
+        await send_telegram(chat_id, "Thik hai, StreekBat abhi aapka POTD solve kar raha hai...")
+
+    elif target_status == "USER_PROMISED":
+        await answer_callback(cb_id, text="Snoozed to 11:30 PM")
+        await send_telegram(
+            chat_id,
+            "Cool, 11:00 PM skip kar diya. Aaram se solve kijiye — agar 11:30 PM tak unsolved raha toh StreekBat safety net sambhal lega.",
+        )
+
+    elif target_status == "USER_DECLINED":
+        await answer_callback(cb_id, text="Paused for today")
+        await send_telegram(
+            chat_id,
+            "Done! Aaj ke POTD ke liye StreekBat paused hai — koi submission ya alert nahi aayega. Kal automatically resume ho jayega.",
+        )
+
+    return {"ok": True, "action": action, "status": target_status}
 
 
 @app.get("/admin/capacity")
