@@ -23,7 +23,12 @@ from leetcode_client import (
     submit_and_poll,
     verify_daily_solved_public,
 )
-from notify import send_admin_alert, send_telegram
+from notify import (
+    build_busy_check_buttons,
+    remove_telegram_buttons,
+    send_admin_alert,
+    send_telegram,
+)
 from solver import generate_styled_solution, repair_solution
 
 load_dotenv()
@@ -197,14 +202,88 @@ async def health_check_user(ctx: inngest.Context) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# 2. DAILY STAGES (IST Schedule, UTC Challenge Keys, Live Verification)
-#    10:00 PM Ask #1 | 10:30 PM Ask #2 | 11:00 PM Auto-Solve
-#    11:30 PM Silent Verify + Emergency Retry | 11:55 PM Silent Verify + Alert
+# 2. DAILY STAGES (IST Schedule, UTC Challenge Keys, Multi-User SQL Filters)
+#    10:00 PM Remind | 10:30 PM 3-Button Check (auto-expires at 10:50 PM)
+#    11:00 PM Auto-Rescue | 11:30 PM Safety Net + Retry | 11:55 PM Final Audit
 # ---------------------------------------------------------------------------
 async def _dispatch_stage(ctx: inngest.Context, stage: str) -> dict:
     def _load_ids():
+        rdate = today_utc()
+        ist_today = today_ist()
         with get_db() as conn, conn.cursor() as cur:
-            cur.execute("SELECT id FROM users WHERE session_valid=TRUE")
+            if stage == "remind":
+                cur.execute(
+                    """
+                    SELECT DISTINCT u.id
+                    FROM users u
+                    LEFT JOIN daily_runs dr
+                      ON dr.user_id = u.id AND dr.run_date = %s
+                    WHERE u.session_valid = TRUE
+                      AND (u.vacation_until IS NULL OR u.vacation_until < %s)
+                      AND (dr.status IS NULL OR dr.status NOT IN ('ALREADY_SOLVED', 'RESCUED', 'USER_DECLINED'))
+                    """,
+                    (rdate, ist_today),
+                )
+            elif stage == "busy_check":
+                cur.execute(
+                    """
+                    SELECT DISTINCT u.id
+                    FROM users u
+                    LEFT JOIN daily_runs dr
+                      ON dr.user_id = u.id AND dr.run_date = %s
+                    WHERE u.session_valid = TRUE
+                      AND (u.vacation_until IS NULL OR u.vacation_until < %s)
+                      AND (dr.status IS NULL OR dr.status NOT IN (
+                          'ALREADY_SOLVED', 'RESCUED', 'USER_DECLINED', 'USER_PROMISED', 'RESCUE_QUEUED'
+                      ))
+                    """,
+                    (rdate, ist_today),
+                )
+            elif stage == "auto_rescue":
+                cur.execute(
+                    """
+                    SELECT DISTINCT u.id
+                    FROM users u
+                    LEFT JOIN daily_runs dr
+                      ON dr.user_id = u.id AND dr.run_date = %s
+                    WHERE u.session_valid = TRUE
+                      AND (u.auto_fallback_consent = TRUE OR (u.vacation_until IS NOT NULL AND u.vacation_until >= %s))
+                      AND (dr.status IS NULL OR dr.status NOT IN (
+                          'ALREADY_SOLVED', 'RESCUED', 'USER_DECLINED', 'USER_PROMISED', 'RESCUE_QUEUED'
+                      ))
+                    """,
+                    (rdate, ist_today),
+                )
+            elif stage == "verify_retry":
+                cur.execute(
+                    """
+                    SELECT DISTINCT u.id
+                    FROM users u
+                    LEFT JOIN daily_runs dr
+                      ON dr.user_id = u.id AND dr.run_date = %s
+                    WHERE u.session_valid = TRUE
+                      AND (u.auto_fallback_consent = TRUE OR (u.vacation_until IS NOT NULL AND u.vacation_until >= %s))
+                      AND (dr.status IS NULL OR dr.status NOT IN (
+                          'ALREADY_SOLVED', 'RESCUED', 'USER_DECLINED', 'RESCUE_QUEUED'
+                      ))
+                    """,
+                    (rdate, ist_today),
+                )
+            elif stage == "final_audit":
+                # Includes session_valid=FALSE so early-expired cookies never slip past 11:55 PM silently
+                cur.execute(
+                    """
+                    SELECT DISTINCT u.id
+                    FROM users u
+                    LEFT JOIN daily_runs dr
+                      ON dr.user_id = u.id AND dr.run_date = %s
+                    WHERE (u.auto_fallback_consent = TRUE OR (u.vacation_until IS NOT NULL AND u.vacation_until >= %s))
+                      AND (dr.status IS NULL OR dr.status NOT IN ('ALREADY_SOLVED', 'RESCUED', 'USER_DECLINED'))
+                    """,
+                    (rdate, ist_today),
+                )
+            else:
+                return []
             return [r["id"] for r in cur.fetchall()]
 
     user_ids = await ctx.step.run("load-active-users", _load_ids)
@@ -280,13 +359,19 @@ async def process_stage_user(ctx: inngest.Context) -> dict:
 
     def _evaluate():
         with get_db() as conn, conn.cursor() as cur:
-            cur.execute("SELECT * FROM users WHERE id=%s AND session_valid=TRUE", (user_id,))
+            if stage == "final_audit":
+                cur.execute("SELECT * FROM users WHERE id=%s", (user_id,))
+            else:
+                cur.execute("SELECT * FROM users WHERE id=%s AND session_valid=TRUE", (user_id,))
             u = cur.fetchone()
             if not u:
                 return {"action": "skip", "reason": "inactive"}
 
             daily = fetch_daily_problem(decrypt_text(u["enc_session"]), decrypt_text(u["enc_csrf"]))
-            maybe_update_refreshed_cookies(conn, u["id"], daily.get("refreshed_session"), daily.get("refreshed_csrf"))
+            if daily.get("is_signed_in"):
+                maybe_update_refreshed_cookies(
+                    conn, u["id"], daily.get("refreshed_session"), daily.get("refreshed_csrf")
+                )
 
             rdate = challenge_date(daily)
             run = ensure_daily_run(conn, u["id"], rdate, daily["slug"], daily["title"])
@@ -299,16 +384,28 @@ async def process_stage_user(ctx: inngest.Context) -> dict:
                     solved_live = True
 
             if solved_live:
-                if run["status"] != "RESCUED":
+                prev_status = run.get("status")
+                if prev_status != "RESCUED":
                     cur.execute(
                         "UPDATE daily_runs SET status='ALREADY_SOLVED', updated_at=NOW() WHERE id=%s",
                         (run["id"],),
                     )
+                # Send ONE silent check-in when first detected during evening reminder/check
+                if stage in ("remind", "busy_check") and prev_status not in ("ALREADY_SOLVED", "RESCUED"):
+                    return {
+                        "action": "already_solved_notify",
+                        "chat_id": u["telegram_chat_id"],
+                        "title": daily["title"],
+                    }
                 return {"action": "skip", "reason": "already_solved_live"}
 
+            if run["status"] == "USER_DECLINED":
+                return {"action": "skip", "reason": "USER_DECLINED"}
+
             # Detect dead cookie immediately instead of running doomed rescues
-            if not daily.get("is_signed_in"):
-                cur.execute("UPDATE users SET session_valid=FALSE, updated_at=NOW() WHERE id=%s", (u["id"],))
+            if not daily.get("is_signed_in") or not u.get("session_valid"):
+                if u.get("session_valid"):
+                    cur.execute("UPDATE users SET session_valid=FALSE, updated_at=NOW() WHERE id=%s", (u["id"],))
                 return {
                     "action": "session_expired",
                     "chat_id": u["telegram_chat_id"],
@@ -319,9 +416,6 @@ async def process_stage_user(ctx: inngest.Context) -> dict:
                     "run_date": rdate.isoformat(),
                 }
 
-            if run["status"] == "USER_DECLINED":
-                return {"action": "skip", "reason": "USER_DECLINED"}
-
             on_vacation = bool(u.get("vacation_until") and u["vacation_until"] >= today_ist())
 
             if stage == "remind" and not on_vacation:
@@ -329,29 +423,50 @@ async def process_stage_user(ctx: inngest.Context) -> dict:
                 return {"action": "remind", "chat_id": u["telegram_chat_id"], "title": daily["title"]}
 
             if stage == "busy_check" and not on_vacation:
+                if run["status"] in ("USER_PROMISED", "RESCUE_QUEUED"):
+                    return {"action": "skip", "reason": run["status"]}
                 cur.execute("UPDATE daily_runs SET status='BUSY_ASKED', updated_at=NOW() WHERE id=%s", (run["id"],))
                 return {
                     "action": "busy_check",
                     "chat_id": u["telegram_chat_id"],
                     "title": daily["title"],
-                    "run_id": run["id"],
+                    "run_id": int(run["id"]),
                 }
 
             if stage == "auto_rescue":
+                if run["status"] in ("USER_PROMISED", "RESCUE_QUEUED"):
+                    return {"action": "skip", "reason": run["status"]}
                 if on_vacation or u["auto_fallback_consent"]:
-                    reason = (
-                        "Travel/Vacation mode active"
-                        if on_vacation
-                        else "No response by 11:00 PM (auto-rescue)"
-                    )
-                    return {"action": "trigger_rescue", "reason": reason, "jitter": True}
-
-            if stage == "verify_retry":
-                if on_vacation or u["auto_fallback_consent"]:
+                    if on_vacation:
+                        reason = "Travel/Vacation mode active"
+                        notice = f"Travel mode active — StreekBat is solving today's POTD ({daily['title']}) now..."
+                    else:
+                        reason = "No response by 10:50 PM (11:00 PM auto-rescue)"
+                        notice = f"No response — StreekBat auto-rescue triggered for {daily['title']}..."
                     return {
                         "action": "trigger_rescue",
-                        "reason": "11:30 PM silent verification found POTD still unsolved (emergency retry)",
+                        "reason": reason,
+                        "jitter": True,
+                        "force": False,
+                        "trigger_notice": notice,
+                    }
+
+            if stage == "verify_retry":
+                if run["status"] == "RESCUE_QUEUED":
+                    return {"action": "skip", "reason": "RESCUE_QUEUED"}
+                if on_vacation or u["auto_fallback_consent"]:
+                    if run["status"] == "USER_PROMISED":
+                        reason = "11:30 PM safety net triggered (promised problem still unsolved)"
+                        notice = f"11:30 PM safety net triggered — {daily['title']} abhi unsolved hai, StreekBat solve kar raha hai..."
+                    else:
+                        reason = "11:30 PM silent verification found POTD still unsolved (emergency retry)"
+                        notice = f"11:30 PM retry triggered — {daily['title']} abhi unsolved hai, StreekBat phir se try kar raha hai..."
+                    return {
+                        "action": "trigger_rescue",
+                        "reason": reason,
                         "jitter": False,
+                        "force": False,
+                        "trigger_notice": notice,
                     }
 
             if stage == "final_audit":
@@ -372,16 +487,48 @@ async def process_stage_user(ctx: inngest.Context) -> dict:
     decision = await ctx.step.run("evaluate-user-stage", _evaluate)
     act = decision["action"]
 
-    if act == "session_expired":
+    if act == "already_solved_notify":
         if decision.get("chat_id"):
             await ctx.step.run(
-                "notify-expired-stage",
+                "send-already-solved",
                 lambda: send_telegram(
                     decision["chat_id"],
-                    "Alert: Aapka LeetCode session expire ho gaya hai. Chrome extension se refresh kar lijiye warna streak rescue nahi ho payega.",
+                    f"Good work! Aaj ka LeetCode Daily ({decision['title']}) solved hai — aapki streak safe hai.",
+                    silent=True,
                 ),
             )
+    elif act == "session_expired":
+        if decision.get("chat_id"):
+            msg = (
+                f"Urgent (11:55 PM): Aapka LeetCode session expired hai aur aaj ka POTD ({decision['title']}) abhi unsolved hai. "
+                f"5:30 AM IST se pehle manually solve kar lijiye ya extension se session refresh kijiye!"
+                if stage == "final_audit"
+                else "Alert: Aapka LeetCode session expire ho gaya hai. Chrome extension se refresh kar lijiye warna streak rescue nahi ho payega."
+            )
+            await ctx.step.run(
+                "notify-expired-stage",
+                lambda: send_telegram(decision["chat_id"], msg),
+            )
         if stage == "final_audit":
+            await ctx.step.run(
+                "escalate-expired-admin-tg",
+                lambda: send_admin_alert(
+                    (
+                        f"[CRITICAL 11:55 PM AUDIT] Session Expired & POTD Unsolved!\n"
+                        f"User: {decision['username']} ({decision['email']})\n"
+                        f"Challenge Date (UTC): {decision['run_date']}\n"
+                        f"Problem: {decision['title']}\n\n"
+                        f"Window stays open until 5:30 AM IST. Reach out to user or mark solved below."
+                    ),
+                    buttons=[
+                        [
+                            {"text": "Retry Bot", "callback_data": f"admin_retry:{user_id}"},
+                            {"text": "Mark Manually Solved", "callback_data": f"admin_done:{user_id}"},
+                        ]
+                    ],
+                ),
+            )
+
             async def _send_expired_audit_email():
                 ok = await send_admin_escalation_email(
                     alert_title="CRITICAL 11:55 PM Audit — Session Expired & Unsolved",
@@ -408,19 +555,36 @@ async def process_stage_user(ctx: inngest.Context) -> dict:
             ),
         )
     elif act == "busy_check":
-        await ctx.step.run(
+        msg_id = await ctx.step.run(
             "send-busy-check",
             lambda: send_telegram(
                 decision["chat_id"],
                 f"10:30 PM Check: {decision['title']} abhi unsolved hai. Are you busy somewhere?",
-                buttons=[
-                    [
-                        {"text": "Yes, solve kar do", "callback_data": f"busy_yes:{decision['run_id']}"},
-                        {"text": "No, main kar lunga", "callback_data": f"busy_no:{decision['run_id']}"},
-                    ]
-                ],
+                buttons=build_busy_check_buttons(decision["run_id"]),
             ),
         )
+
+        # Self-expiring 10:50 PM button window (0 extra crons, 0 extra DB columns)
+        wait_seconds = 20 if is_dry_run() else 20 * 60
+        await ctx.step.sleep("wait-busy-window", timedelta(seconds=wait_seconds))
+
+        async def _expire_busy_window():
+            with get_db() as conn, conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE daily_runs
+                    SET status='NO_RESPONSE', updated_at=NOW()
+                    WHERE id=%s AND status='BUSY_ASKED'
+                    RETURNING id
+                    """,
+                    (decision["run_id"],),
+                )
+                expired = cur.fetchone() is not None
+            if expired and msg_id:
+                await remove_telegram_buttons(decision["chat_id"], msg_id)
+            return {"expired": expired, "message_id": msg_id}
+
+        await ctx.step.run("expire-busy-check", _expire_busy_window)
     elif act == "trigger_rescue":
         await ctx.step.send_event(
             "enqueue-rescue",
@@ -430,7 +594,8 @@ async def process_stage_user(ctx: inngest.Context) -> dict:
                     "user_id": user_id,
                     "reason": decision["reason"],
                     "jitter": bool(decision.get("jitter", True)),
-                    "force": True,
+                    "force": bool(decision.get("force", False)),
+                    "trigger_notice": decision.get("trigger_notice", ""),
                 },
             ),
         )
@@ -498,6 +663,7 @@ async def rescue_user(ctx: inngest.Context) -> dict:
     reason = str(ctx.event.data.get("reason") or "Auto-rescue")
     use_jitter = bool(ctx.event.data.get("jitter", False))
     force = bool(ctx.event.data.get("force", False))
+    trigger_notice = str(ctx.event.data.get("trigger_notice") or "")
     increment_metric("job_runs")
 
     if use_jitter:
@@ -515,7 +681,10 @@ async def rescue_user(ctx: inngest.Context) -> dict:
             lc_sess = decrypt_text(u["enc_session"])
             csrf = decrypt_text(u["enc_csrf"])
             daily = fetch_daily_problem(lc_sess, csrf)
-            maybe_update_refreshed_cookies(conn, u["id"], daily.get("refreshed_session"), daily.get("refreshed_csrf"))
+            if daily.get("is_signed_in"):
+                maybe_update_refreshed_cookies(
+                    conn, u["id"], daily.get("refreshed_session"), daily.get("refreshed_csrf")
+                )
 
             rdate = challenge_date(daily)
             run = ensure_daily_run(conn, u["id"], rdate, daily["slug"], daily["title"])
@@ -575,6 +744,13 @@ async def rescue_user(ctx: inngest.Context) -> dict:
                 ),
             )
         return {"status": ctx_data["reason"]}
+
+    # Sent AFTER jitter & live verification so users never get a false "triggered" alarm
+    if trigger_notice and ctx_data.get("chat_id"):
+        await ctx.step.run(
+            "notify-rescue-started",
+            lambda: send_telegram(ctx_data["chat_id"], trigger_notice),
+        )
 
     def _run_sample(candidate_code: str) -> dict:
         with get_db() as conn, conn.cursor() as cur:
